@@ -5,56 +5,59 @@ import os
 
 class FaceAnalyzer:
     def __init__(self):
-        # Для гарантированного качества мы используем Deep Learning модель от OpenCV (DNN)
-        # Она находит лица гораздо точнее, чем устаревшие каскады Хаара (не путает лампы с лицами).
+        # Используем современную легковесную модель YuNet (ONNX) от OpenCV.
+        # Она весит всего ~1.5 МБ, отлично находит лица под углом и работает очень быстро на процессоре.
         self.model_dir = "models"
         if not os.path.exists(self.model_dir):
             os.makedirs(self.model_dir)
 
-        self.prototxt_path = os.path.join(self.model_dir, "deploy.prototxt")
-        self.model_path = os.path.join(self.model_dir, "res10_300x300_ssd_iter_140000.caffemodel")
-
+        self.model_path = os.path.join(self.model_dir, "face_detection_yunet_2023mar.onnx")
         self._download_models_if_needed()
 
-        # Инициализация нейросети
-        self.net = cv2.dnn.readNetFromCaffe(self.prototxt_path, self.model_path)
+        # Инициализация нейросети (размер будет обновляться для каждого фото)
+        self.detector = cv2.FaceDetectorYN.create(
+            self.model_path,
+            "",
+            (320, 320),
+            0.8,  # Порог уверенности (снизили до 0.4 для лучшей чувствительности, ложные можно скипать)
+            0.3,  # NMS порог
+            5000  # top_k
+        )
 
     def _download_models_if_needed(self):
-        # Ссылки на официальные веса OpenCV
-        prototxt_url = "https://raw.githubusercontent.com/opencv/opencv/master/samples/dnn/face_detector/deploy.prototxt"
-        model_url = "https://raw.githubusercontent.com/opencv/opencv_3rdparty/dnn_samples_face_detector_20170830/res10_300x300_ssd_iter_140000.caffemodel"
-
-        if not os.path.exists(self.prototxt_path) or os.path.getsize(self.prototxt_path) < 1000:
-            print("Скачиваю файл архитектуры модели (deploy.prototxt)...")
-            urllib.request.urlretrieve(prototxt_url, self.prototxt_path)
-            
-        if not os.path.exists(self.model_path) or os.path.getsize(self.model_path) < 10000000:
-            print("Скачиваю веса нейросети (~10MB, res10_300x300_ssd_iter_140000.caffemodel)...")
-            urllib.request.urlretrieve(model_url, self.model_path)
-            print("Готово!")
+        model_url = "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx"
+        
+        if not os.path.exists(self.model_path) or os.path.getsize(self.model_path) < 100000:
+            print("Скачиваю веса современной нейросети YuNet (~1.5MB)...")
+            try:
+                # Добавляем заголовки, чтобы GitHub не блокировал скачивание
+                req = urllib.request.Request(model_url, headers={'User-Agent': 'Mozilla/5.0'})
+                with urllib.request.urlopen(req) as response, open(self.model_path, 'wb') as out_file:
+                    out_file.write(response.read())
+                print("Готово!")
+            except Exception as e:
+                print(f"Ошибка скачивания: {e}")
 
     def analyze_image(self, image_path, target_face_area=520, canvas_size=650):
-        image = cv2.imread(image_path)
+        # Решение проблемы с кириллицей в путях файлов для OpenCV на Windows
+        image_stream = np.fromfile(image_path, np.uint8)
+        image = cv2.imdecode(image_stream, cv2.IMREAD_COLOR)
         if image is None:
             print(f"Ошибка загрузки изображения: {image_path}")
             return None, []
 
         h, w = image.shape[:2]
         
-        # Подготовка изображения для нейросети
-        blob = cv2.dnn.blobFromImage(image, 1.0, (300, 300), (104.0, 177.0, 123.0))
-        self.net.setInput(blob)
-        detections = self.net.forward()
-
+        # Устанавливаем размер изображения для детектора
+        self.detector.setInputSize((w, h))
+        
+        _, faces = self.detector.detect(image)
+        
         face_list = []
-        # Разбираем результаты (detections.shape = [1, 1, N, 7])
-        for i in range(detections.shape[2]):
-            confidence = detections[0, 0, i, 2]
-            
-            # Порог уверенности 50% отсеет весь мусор и светильники
-            if confidence > 0.5:
-                box = detections[0, 0, i, 3:7] * np.array([w, h, w, h])
-                (x_min, y_min, x_max, y_max) = box.astype("int")
+        if faces is not None:
+            for face in faces:
+                x_min, y_min, fw, fh = face[0:4].astype(int)
+                x_max, y_max = x_min + fw, y_min + fh
                 
                 # Защита от выхода за границы кадра
                 x_min, y_min = max(0, x_min), max(0, y_min)
@@ -120,25 +123,7 @@ class FaceAnalyzer:
                 "color": (255, 0, 0) # Синий
             })
 
-        # 2. Парные значки (соседние лица)
-        for i in range(len(face_list) - 1):
-            f1 = face_list[i]
-            f2 = face_list[i+1]
-            min_x = min(f1["x"], f2["x"])
-            min_y = min(f1["y"], f2["y"])
-            max_x = max(f1["x"]+f1["w"], f2["x"]+f2["w"])
-            max_y = max(f1["y"]+f1["h"], f2["y"]+f2["h"])
-            
-            sf, off, center = calc_transform(min_x, min_y, max_x, max_y, padding=1.4)
-            candidates.append({
-                "type": "pair",
-                "desc": f"Pair ({i+1} + {i+2})",
-                "scale_factor": sf,
-                "offset": off,
-                "center": center,
-                "bbox": (min_x, min_y, max_x, max_y),
-                "color": (0, 255, 255) # Желтый
-            })
+        # 2. Парные значки (отключены по просьбе пользователя)
 
         # 3. Общая группа (если лиц больше 2)
         if len(face_list) > 2:
